@@ -1,6 +1,6 @@
 // Local tests for payment verification + agent execution with mocked RPC.
 // Run: node test.mjs
-import { AGENTS, PAY_TO, verifyPayment, handleCall, priceWei } from "./worker.js";
+import { AGENTS, PAY_TO, verifyPayment, handleCall, priceWei, handleRegister, handleTopup, handleMachineCall } from "./worker.js";
 
 let pass = 0, fail = 0;
 const check = (name, cond) => { cond ? pass++ : fail++; console.log(`${cond ? "PASS" : "FAIL"} ${name}`); };
@@ -98,6 +98,28 @@ check("failed execution releases payment for retry", out.status === 502 && out.b
 // 12. Unknown agent / bad input
 out = await handleCall({ agentId: "nope", input: "x", txHash: HASH }, {}, mockRpc({}));
 check("unknown agent rejected", out.status === 400);
+
+
+// 13. Machine buyer: register -> top up 1 QMS -> call deducts -> refund on failure
+const store3 = new Map();
+const kv3 = { get: async (k) => store3.get(k) ?? null, put: async (k, v) => store3.set(k, v), delete: async (k) => store3.delete(k) };
+const env3 = { REGISTRY_KV: kv3 };
+let reg = await handleRegister({ label: "test-bot" }, env3);
+check("register issues qms_ key, hash only stored", reg.status === 201 && /^qms_[0-9a-f]{48}$/.test(reg.body.apiKey) && ![...store3.keys()].join().includes(reg.body.apiKey));
+const key = reg.body.apiKey;
+out = await handleMachineCall(key, { agentId: "quote-api", input: "x" }, env3, mockRpc({}));
+check("machine call with empty balance refused 402", out.status === 402 && /insufficient/.test(out.body.error));
+const depTx = { from: FROM, to: PAY_TO, value: "0x" + (10n**18n).toString(16) }; // 1 QMS
+out = await handleTopup(key, { txHash: HASH }, env3, mockRpc({ tx: depTx, receipt: goodReceipt }));
+check("topup credits 1 QMS", out.status === 200 && out.body.balanceQms === "1.0");
+out = await handleTopup(key, { txHash: HASH }, env3, mockRpc({ tx: depTx, receipt: goodReceipt }));
+check("topup replay rejected", out.status === 402 && /already used/.test(out.body.error));
+out = await handleMachineCall(key, { agentId: "quote-api", input: "shipping" }, env3, mockRpc({}));
+check("machine quote call deducts 0.001", out.status === 200 && out.body.balanceQms === "0.999" && out.body.result.length > 10);
+out = await handleMachineCall(key, { agentId: "noa-sentinel", input: "bad" }, env3, mockRpc({}));
+check("failed machine call refunds price", out.status === 502 && out.body.balanceQms === "0.999");
+out = await handleMachineCall("qms_" + "0".repeat(48), { agentId: "quote-api", input: "x" }, env3, mockRpc({}));
+check("unknown key rejected 401", out.status === 401);
 
 console.log(`\n${pass} PASS, ${fail} FAIL`);
 process.exit(fail ? 1 : 0);
