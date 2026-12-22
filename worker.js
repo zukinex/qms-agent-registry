@@ -174,9 +174,78 @@ export function riskLines(owners, threshold) {
   return risks;
 }
 
-async function runSentinel(input, fetchFn) {
+
+// --- Sentry Agent Tracing (fail-open, metadata only) -----------------------
+// One trace per paid agent call: root gen_ai.invoke_agent, one child
+// gen_ai.chat (model agents, with real token usage) or gen_ai.execute_tool
+// (Sentinel chain reads / quote lookup). No prompts, answers, wallet
+// addresses, tx hashes, or API keys are ever sent. If SENTRY_DSN is unset
+// or Sentry is unreachable, the agent call is completely unaffected.
+const hexId = (bytes) => [...crypto.getRandomValues(new Uint8Array(bytes))]
+  .map((b) => b.toString(16).padStart(2, "0")).join("");
+export function newTrace(agent) {
+  return { traceId: hexId(16), rootSpanId: hexId(8), agent,
+           start: Date.now() / 1000, spans: [], status: "ok", errorType: null };
+}
+function traceSpan(trace, op, description, start, data, status = "ok") {
+  if (!trace) return;
+  trace.spans.push({ trace_id: trace.traceId, span_id: hexId(8),
+    parent_span_id: trace.rootSpanId, op, description,
+    start_timestamp: start, timestamp: Date.now() / 1000, status, data });
+}
+export function buildSentryEnvelope(trace, dsn) {
+  const eventId = hexId(16);
+  const rootData = { "gen_ai.operation.name": "invoke_agent",
+    "gen_ai.agent.name": trace.agent.name, "registry.agent.id": trace.agent.id,
+    "registry.price_qms": trace.agent.priceQms };
+  if (trace.errorType) rootData["error.type"] = trace.errorType;
+  if (trace.paymentKind) rootData["registry.payment_kind"] = trace.paymentKind;
+  const payload = { event_id: eventId, timestamp: Date.now() / 1000,
+    start_timestamp: trace.start, platform: "javascript",
+    environment: "production", transaction: `invoke_agent ${trace.agent.name}`,
+    contexts: { trace: { trace_id: trace.traceId, span_id: trace.rootSpanId,
+      op: "gen_ai.invoke_agent", status: trace.status, data: rootData } },
+    spans: trace.spans,
+    sdk: { name: "qms-agent-registry.manual", version: "1.0.0" } };
+  return [JSON.stringify({ event_id: eventId, sent_at: new Date().toISOString(), dsn }),
+    JSON.stringify({ type: "transaction", content_type: "application/json" }),
+    JSON.stringify(payload)].join("\n");
+}
+export async function sendSentryTrace(trace, env, fetchFn = fetch) {
+  try {
+    const dsn = env?.SENTRY_DSN;
+    if (!dsn || !trace) return false;
+    const u = new URL(dsn);
+    const projectId = u.pathname.replace(/\//g, "");
+    if (!u.username || !projectId) return false;
+    const res = await fetchFn(`${u.protocol}//${u.host}/api/${projectId}/envelope/`, {
+      method: "POST",
+      headers: { "content-type": "application/x-sentry-envelope",
+        "x-sentry-auth": `Sentry sentry_version=7, sentry_client=qms-agent-registry/1.0, sentry_key=${u.username}` },
+      body: buildSentryEnvelope(trace, dsn),
+    });
+    return !!res?.ok;
+  } catch { return false; }
+}
+async function tracedExecute(agent, input, env, fetchFn, paymentKind) {
+  const trace = newTrace(agent);
+  try {
+    const result = await executeAgent(agent.id, input, env, fetchFn, trace);
+    trace.status = "ok";
+    return { result, trace };
+  } catch (e) {
+    trace.status = "internal_error";
+    trace.errorType = /returned no answer/.test(e.message) ? "empty_model_answer"
+      : /not configured/.test(e.message) ? "adapter_not_configured" : "agent_error";
+    e.__trace = trace;
+    throw e;
+  } finally { trace.paymentKind = paymentKind; }
+}
+
+async function runSentinel(input, fetchFn, trace) {
   const address = (input || "").trim();
   if (!isAddress(address)) throw new Error("input must be a vault or wallet address (0x…40 hex)");
+  if (trace) trace.__sentinelStart = Date.now() / 1000;
   const call = (data) => rpc(fetchFn, "eth_call", [{ to: address, data }, "latest"]).catch(() => "0x");
   const [balanceHex, nonceHex, ownersHex, thresholdHex] = await Promise.all([
     rpc(fetchFn, "eth_getBalance", [address, "latest"]),
@@ -184,6 +253,7 @@ async function runSentinel(input, fetchFn) {
     call(SELECTORS.owners),
     call(SELECTORS.threshold),
   ]);
+  const __t0 = trace?.__sentinelStart;
   const owners = decodeAddressArray(ownersHex);
   const threshold = owners.length ? parseInt(thresholdHex, 16) || 0 : 0;
   const balanceQms = Number(BigInt(balanceHex)) / 1e18;
@@ -207,6 +277,11 @@ async function runSentinel(input, fetchFn) {
       : ["Risk check: one private key controls this wallet. If that key is lost or stolen, the funds are gone."]),
     `Verify on QMS Scan: ${EXPLORER}/address/${address}`,
   ];
+  traceSpan(trace, "gen_ai.execute_tool", "execute_tool qms_rpc_reads", __t0 || Date.now() / 1000, {
+    "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "qms_rpc_reads",
+    "gen_ai.agent.name": "Noa Sentinel", "qms.chain_id": CHAIN_ID,
+    "qms.rpc_calls": 4, "qms.is_multisig": owners.length > 0,
+    "qms.signers": owners.length, "qms.threshold": threshold });
   return lines.join("\n");
 }
 
@@ -218,15 +293,19 @@ const QUOTES = [
   "First mover in a small ecosystem beats tenth mover in a big one.",
 ];
 
-function runQuote(input) {
+function runQuote(input, trace) {
   const topic = (input || "").trim();
   const idx = Math.floor(Math.random() * QUOTES.length);
+  traceSpan(trace, "gen_ai.execute_tool", "execute_tool quote_lookup", Date.now() / 1000, {
+    "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "quote_lookup",
+    "gen_ai.agent.name": "Quote API" });
   return topic ? `On "${topic}": ${QUOTES[idx]}` : QUOTES[idx];
 }
 
-async function runGemini(input, env, fetchFn) {
+async function runGemini(input, env, fetchFn, trace) {
   if (!env?.GEMINI_API_KEY)
     throw new Error("Gemini Flash adapter is not configured yet (operator must set the GEMINI_API_KEY secret). Do not pay yet.");
+  const __t0 = Date.now() / 1000;
   const res = await fetchFn(
     "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
     {
@@ -237,18 +316,31 @@ async function runGemini(input, env, fetchFn) {
   );
   const out = await res.json();
   const text = out?.candidates?.[0]?.content?.parts?.map((p) => p.text).join("");
+  const u = out?.usageMetadata || {};
+  traceSpan(trace, "gen_ai.chat", "chat gemini-3.5-flash-lite", __t0, {
+    "gen_ai.operation.name": "chat", "gen_ai.provider.name": "google",
+    "gen_ai.request.model": "gemini-3.5-flash-lite",
+    "gen_ai.response.model": out?.modelVersion || "gemini-3.5-flash-lite",
+    "gen_ai.agent.name": "Gemini Flash",
+    "gen_ai.usage.input_tokens": u.promptTokenCount ?? 0,
+    "gen_ai.usage.output_tokens": u.candidatesTokenCount ?? 0,
+    "gen_ai.usage.total_tokens": u.totalTokenCount ?? 0,
+    "gen_ai.response.finish_reasons": JSON.stringify([out?.candidates?.[0]?.finishReason || "unknown"]),
+    ...(text ? {} : { "error.type": "empty_model_answer" }) }, text ? "ok" : "internal_error");
   if (!text) throw new Error("Gemini returned no answer: " + JSON.stringify(out).slice(0,300));
   return text;
 }
 
-async function runFireworks(input, env, fetchFn) {
+async function runFireworks(input, env, fetchFn, trace) {
   if (!env?.FIREWORKS_API_KEY)
     throw new Error("Fireworks adapter is not configured yet (Nexus access pending buildathon approval; operator must set the FIREWORKS_API_KEY secret). Do not pay yet.");
+  const __t0 = Date.now() / 1000;
+  const model = env.FIREWORKS_MODEL || "accounts/fireworks/models/deepseek-v4p1-flash";
   const res = await fetchFn("https://api.fireworks.ai/inference/v1/chat/completions", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${env.FIREWORKS_API_KEY}` },
     body: JSON.stringify({
-      model: env.FIREWORKS_MODEL || "accounts/fireworks/models/deepseek-v4p1-flash",
+      model,
       messages: [
         { role: "system", content: "Context: QMS Network is a Layer-1 blockchain for the post-quantum era, testnet chain 19480. When the user asks about QMS, answer about that blockchain, not Quality Management System. Answer directly and concisely in the same language as the user, final answer only." },
         { role: "user", content: String(input || "").slice(0, 4000) },
@@ -260,6 +352,18 @@ async function runFireworks(input, env, fetchFn) {
   const out = await res.json();
   const msg = out?.choices?.[0]?.message;
   const text = msg?.content;
+  const u = out?.usage || {};
+  traceSpan(trace, "gen_ai.chat", `chat ${model}`, __t0, {
+    "gen_ai.operation.name": "chat", "gen_ai.provider.name": "fireworks",
+    "gen_ai.request.model": model,
+    "gen_ai.response.model": out?.model || model,
+    "gen_ai.agent.name": "Fireworks Model",
+    "gen_ai.request.max_tokens": 4096,
+    "gen_ai.usage.input_tokens": u.prompt_tokens ?? 0,
+    "gen_ai.usage.output_tokens": u.completion_tokens ?? 0,
+    "gen_ai.usage.total_tokens": u.total_tokens ?? 0,
+    "gen_ai.response.finish_reasons": JSON.stringify([out?.choices?.[0]?.finish_reason || "unknown"]),
+    ...(text ? {} : { "error.type": "empty_model_answer" }) }, text ? "ok" : "internal_error");
   if (!text) throw new Error("Fireworks returned no answer: " + JSON.stringify(out).slice(0, 300));
   return text;
 }
@@ -274,12 +378,12 @@ export function agentAvailability(agent, env = {}) {
   return { available: true, reason: null };
 }
 
-export async function executeAgent(agentId, input, env = {}, fetchFn = fetch) {
+export async function executeAgent(agentId, input, env = {}, fetchFn = fetch, trace = null) {
   switch (agentId) {
-    case "noa-sentinel": return runSentinel(input, fetchFn);
-    case "quote-api": return runQuote(input);
-    case "gemini-flash": return runGemini(input, env, fetchFn);
-    case "fireworks-model": return runFireworks(input, env, fetchFn);
+    case "noa-sentinel": return runSentinel(input, fetchFn, trace);
+    case "quote-api": return runQuote(input, trace);
+    case "gemini-flash": return runGemini(input, env, fetchFn, trace);
+    case "fireworks-model": return runFireworks(input, env, fetchFn, trace);
     default: throw new Error(`unknown agent: ${agentId}`);
   }
 }
@@ -578,10 +682,12 @@ export async function handleMachineCall(apiKey, body, env = {}, fetchFn = fetch)
     return { status: 502, body: { ok: false, error: "Escrow release failed: " + e.message + " Balance refunded.", balanceQms: fmtQms(acct.balanceWei) } };
   }
   try {
-    const result = await executeAgent(agent.id, body.input, env, fetchFn);
+    const { result, trace } = await tracedExecute(agent, body.input, env, fetchFn, "machine");
+    await sendSentryTrace(trace, env, fetchFn);
     await recordEvent(env, { agent: agent.id, priceWei: price.toString(), priceQms: agent.priceQms, buyer: `key:${acct.id}` });
     return { status: 200, body: { ok: true, agent: agent.id, priceQms: agent.priceQms, balanceQms: fmtQms(acct.balanceWei), escrowTx, result } };
   } catch (e) {
+    if (e.__trace) await sendSentryTrace(e.__trace, env, fetchFn);
     acct.balanceWei = (BigInt(acct.balanceWei) + price).toString();
     await saveAccount(env, acct);
     return { status: 502, body: { ok: false, error: `${e.message} Price refunded to your balance.`, balanceQms: fmtQms(acct.balanceWei) } };
@@ -660,7 +766,8 @@ export async function handleCall(body, env = {}, fetchFn = fetch) {
   const payment = await verifyPayment({ agent, txHash: body.txHash, fetchFn, kv });
   if (!payment.ok) return { status: 402, body: { ok: false, error: payment.reason } };
   try {
-    const result = await executeAgent(agent.id, body.input, env, fetchFn);
+    const { result, trace } = await tracedExecute(agent, body.input, env, fetchFn, "human");
+    await sendSentryTrace(trace, env, fetchFn);
     await recordEvent(env, { agent: agent.id, priceWei: payment.valueWei, priceQms: agent.priceQms, buyer: payment.from.toLowerCase(), tx: body.txHash });
     return {
       status: 200,
@@ -675,6 +782,7 @@ export async function handleCall(body, env = {}, fetchFn = fetch) {
       },
     };
   } catch (e) {
+    if (e.__trace) await sendSentryTrace(e.__trace, env, fetchFn);
     // The service did not run, so release the payment mark: the same tx can
     // be retried instead of the buyer paying twice for one result.
     let paymentReusable = false;
